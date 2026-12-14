@@ -1,4 +1,4 @@
-module bookery
+module github.com/Patrick-Vogt/bookery/server
 
 go 1.26.0
 

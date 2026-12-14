@@ -15,73 +15,67 @@ import (
 	"net/textproto"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
-// Config describes the SMTP account. Security is "starttls", "tls" or "none".
+// Ways to secure the connection to the mail server.
+const (
+	SecurityStartTLS = "starttls"
+	SecurityTLS      = "tls"
+	SecurityNone     = "none"
+)
+
+const (
+	sendTimeout    = 3 * time.Minute
+	dialTimeout    = 20 * time.Second
+	base64LineSize = 76
+)
+
+// Config describes the SMTP account.
 type Config struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
-	Security string `json:"security"`
+	Security string `json:"security"` // one of the Security constants
 	Username string `json:"username"`
 	Password string `json:"password"`
 	From     string `json:"from"`
 }
 
-// Message is one mail. Attachment is a file path and may be empty.
+// Message is one mail.
 type Message struct {
-	To, Subject, Body          string
-	Attachment, AttachmentName string
+	To             string
+	Subject        string
+	Body           string
+	Attachment     string // file path; empty sends none
+	AttachmentName string // file name the recipient sees
 }
 
-// Send delivers m. The caller must have validated the addresses.
-func Send(ctx context.Context, c Config, m Message) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+// Send delivers message. The caller must have validated the addresses.
+func Send(ctx context.Context, config Config, message Message) error {
+	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 
-	conn, err := (&net.Dialer{Timeout: 20 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	client, err := connect(ctx, config)
 	if err != nil {
-		return fmt.Errorf("connect to mail server: %w", err)
-	}
-	defer conn.Close()
-	deadline, _ := ctx.Deadline()
-	if err := conn.SetDeadline(deadline); err != nil {
 		return err
-	}
-	tlsConfig := &tls.Config{ServerName: c.Host, MinVersion: tls.VersionTLS12}
-	if c.Security == "tls" {
-		conn = tls.Client(conn, tlsConfig)
-	}
-	client, err := smtp.NewClient(conn, c.Host)
-	if err != nil {
-		return fmt.Errorf("talk to mail server: %w", err)
 	}
 	defer client.Close()
 
-	if c.Security == "starttls" {
-		if err := client.StartTLS(tlsConfig); err != nil {
-			return fmt.Errorf("start TLS: %w", err)
-		}
-	}
-	if c.Username != "" {
-		if err := client.Auth(smtp.PlainAuth("", c.Username, c.Password, c.Host)); err != nil {
-			return fmt.Errorf("sign in to mail server: %w", err)
-		}
-	}
-	if err := client.Mail(c.From); err != nil {
+	if err := client.Mail(config.From); err != nil {
 		return fmt.Errorf("sender rejected: %w", err)
 	}
-	if err := client.Rcpt(m.To); err != nil {
+	if err := client.Rcpt(message.To); err != nil {
 		return fmt.Errorf("recipient rejected: %w", err)
 	}
-	w, err := client.Data()
+	body, err := client.Data()
 	if err != nil {
 		return err
 	}
-	if err := write(w, c.From, m); err != nil {
+	if err := writeMessage(body, config.From, message); err != nil {
 		return fmt.Errorf("write message: %w", err)
 	}
-	if err := w.Close(); err != nil {
+	if err := body.Close(); err != nil {
 		return fmt.Errorf("message rejected: %w", err)
 	}
 	// The message is accepted at this point; a failing QUIT doesn't matter.
@@ -89,72 +83,133 @@ func Send(ctx context.Context, c Config, m Message) error {
 	return nil
 }
 
-func write(out io.Writer, from string, m Message) error {
-	bw := bufio.NewWriter(out)
-	mw := multipart.NewWriter(bw)
-	fmt.Fprintf(bw, "From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=%q\r\n\r\n",
-		from, m.To, mime.QEncoding.Encode("utf-8", m.Subject), time.Now().Format(time.RFC1123Z), mw.Boundary())
+// connect opens a signed-in SMTP session. The context's deadline applies to the
+// whole conversation, not only to dialling.
+func connect(ctx context.Context, config Config) (*smtp.Client, error) {
+	dialer := net.Dialer{Timeout: dialTimeout}
+	address := net.JoinHostPort(config.Host, strconv.Itoa(config.Port))
+	connection, err := dialer.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("connect to mail server: %w", err)
+	}
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+		if err := connection.SetDeadline(deadline); err != nil {
+			_ = connection.Close()
+			return nil, err
+		}
+	}
 
-	text, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}})
+	tlsConfig := &tls.Config{ServerName: config.Host, MinVersion: tls.VersionTLS12}
+	if config.Security == SecurityTLS {
+		connection = tls.Client(connection, tlsConfig)
+	}
+	client, err := smtp.NewClient(connection, config.Host)
+	if err != nil {
+		_ = connection.Close()
+		return nil, fmt.Errorf("talk to mail server: %w", err)
+	}
+	if err := secureAndSignIn(client, config, tlsConfig); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	return client, nil
+}
+
+func secureAndSignIn(client *smtp.Client, config Config, tlsConfig *tls.Config) error {
+	if config.Security == SecurityStartTLS {
+		if err := client.StartTLS(tlsConfig); err != nil {
+			return fmt.Errorf("start TLS: %w", err)
+		}
+	}
+	if config.Username == "" {
+		return nil
+	}
+	auth := smtp.PlainAuth("", config.Username, config.Password, config.Host)
+	if err := client.Auth(auth); err != nil {
+		return fmt.Errorf("sign in to mail server: %w", err)
+	}
+	return nil
+}
+
+// writeMessage writes the headers, the text and the attachment as MIME.
+func writeMessage(destination io.Writer, from string, message Message) error {
+	buffered := bufio.NewWriter(destination)
+	parts := multipart.NewWriter(buffered)
+	_, err := fmt.Fprintf(buffered,
+		"From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMIME-Version: 1.0\r\n"+
+			"Content-Type: multipart/mixed; boundary=%q\r\n\r\n",
+		from,
+		message.To,
+		mime.QEncoding.Encode("utf-8", message.Subject),
+		time.Now().Format(time.RFC1123Z),
+		parts.Boundary())
 	if err != nil {
 		return err
 	}
-	if _, err := io.WriteString(text, m.Body+"\r\n"); err != nil {
+
+	text, err := parts.CreatePart(textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}})
+	if err != nil {
 		return err
 	}
-
-	if m.Attachment != "" {
-		f, err := os.Open(m.Attachment)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		kind := "application/epub+zip"
-		if len(m.AttachmentName) > 4 && m.AttachmentName[len(m.AttachmentName)-4:] == ".pdf" {
-			kind = "application/pdf"
-		}
-		part, err := mw.CreatePart(textproto.MIMEHeader{
-			"Content-Type":              {mime.FormatMediaType(kind, map[string]string{"name": m.AttachmentName})},
-			"Content-Disposition":       {mime.FormatMediaType("attachment", map[string]string{"filename": m.AttachmentName})},
-			"Content-Transfer-Encoding": {"base64"},
-		})
-		if err != nil {
-			return err
-		}
-		lines := &wrapper{w: part}
-		enc := base64.NewEncoder(base64.StdEncoding, lines)
-		if _, err := io.Copy(enc, f); err != nil {
-			return err
-		}
-		if err := enc.Close(); err != nil {
-			return err
-		}
-	}
-	if err := mw.Close(); err != nil {
+	if _, err := io.WriteString(text, message.Body+"\r\n"); err != nil {
 		return err
 	}
-	return bw.Flush()
+	if message.Attachment != "" {
+		if err := writeAttachment(parts, message.Attachment, message.AttachmentName); err != nil {
+			return err
+		}
+	}
+	if err := parts.Close(); err != nil {
+		return err
+	}
+	return buffered.Flush()
 }
 
-// wrapper breaks base64 output into 76-character lines.
-type wrapper struct {
-	w   io.Writer
-	col int
+func writeAttachment(parts *multipart.Writer, path, name string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	contentType := "application/epub+zip"
+	if strings.HasSuffix(name, ".pdf") {
+		contentType = "application/pdf"
+	}
+	part, err := parts.CreatePart(textproto.MIMEHeader{
+		"Content-Type":              {mime.FormatMediaType(contentType, map[string]string{"name": name})},
+		"Content-Disposition":       {mime.FormatMediaType("attachment", map[string]string{"filename": name})},
+		"Content-Transfer-Encoding": {"base64"},
+	})
+	if err != nil {
+		return err
+	}
+	encoder := base64.NewEncoder(base64.StdEncoding, &lineWrapper{destination: part})
+	if _, err := io.Copy(encoder, file); err != nil {
+		return err
+	}
+	return encoder.Close()
 }
 
-func (l *wrapper) Write(p []byte) (int, error) {
-	total := len(p)
-	for len(p) > 0 {
-		n := min(76-l.col, len(p))
-		if _, err := l.w.Write(p[:n]); err != nil {
+// lineWrapper breaks base64 output into lines of the length MIME allows.
+type lineWrapper struct {
+	destination io.Writer
+	column      int
+}
+
+func (w *lineWrapper) Write(data []byte) (int, error) {
+	total := len(data)
+	for len(data) > 0 {
+		count := min(base64LineSize-w.column, len(data))
+		if _, err := w.destination.Write(data[:count]); err != nil {
 			return 0, err
 		}
-		p, l.col = p[n:], l.col+n
-		if l.col == 76 {
-			if _, err := io.WriteString(l.w, "\r\n"); err != nil {
+		data, w.column = data[count:], w.column+count
+		if w.column == base64LineSize {
+			if _, err := io.WriteString(w.destination, "\r\n"); err != nil {
 				return 0, err
 			}
-			l.col = 0
+			w.column = 0
 		}
 	}
 	return total, nil

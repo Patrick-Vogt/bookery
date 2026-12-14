@@ -1,15 +1,3 @@
-// Package store opens the SQLite database and owns its schema.
-package store
-
-import (
-	"database/sql"
-	"fmt"
-	"net/url"
-
-	_ "modernc.org/sqlite"
-)
-
-const schema = `
 CREATE TABLE IF NOT EXISTS users (
 	id INTEGER PRIMARY KEY,
 	name TEXT NOT NULL,
@@ -67,24 +55,3 @@ CREATE TRIGGER IF NOT EXISTS books_au AFTER UPDATE ON books BEGIN
 	INSERT INTO books_fts(books_fts, rowid, title, author, series) VALUES ('delete', old.id, old.title, old.author, old.series);
 	INSERT INTO books_fts(rowid, title, author, series) VALUES (new.id, new.title, new.author, new.series);
 END;
-`
-
-// Open opens (and creates if needed) the database at path.
-func Open(path string) (*sql.DB, error) {
-	q := url.Values{}
-	q.Add("_pragma", "foreign_keys(1)")
-	q.Add("_pragma", "journal_mode(WAL)")
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Set("_txlock", "immediate")
-	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}).String()
-
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open database: %w", err)
-	}
-	if _, err := db.Exec(schema); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("apply schema: %w", err)
-	}
-	return db, nil
-}

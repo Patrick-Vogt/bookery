@@ -7,3 +7,4 @@
 /uploads
 *.db
 *.db-*
+/server/bin

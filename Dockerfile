@@ -10,7 +10,7 @@ WORKDIR /src
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bookery .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bookery ./cmd/bookery
 
 FROM debian:trixie-slim
 # Poppler renders PDF covers. Calibre converts MOBI, AZW, AZW3 and FB2; it is

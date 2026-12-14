@@ -1,12 +1,17 @@
+name: bookery
+
 services:
   bookery:
-    build: .
+    build:
+      context: .
+      args:
+        WITH_CALIBRE: "${WITH_CALIBRE:-1}"
     ports:
-      - "8080:8080"
+      - "${BOOKERY_PORT:-8080}:8080"
     volumes:
       - bookery-data:/data
       # Drop books here, then use "Import from server folder".
-      - ./import:/import:ro
+      - "${BOOKERY_IMPORT_FOLDER:-./import}:/import:ro"
     restart: unless-stopped
 
 volumes:

@@ -17,17 +17,21 @@ import (
 	"golang.org/x/net/html/charset"
 )
 
-// Meta is what an EPUB says about itself. Cover is nil if it has none.
-type Meta struct {
-	Title, Author, Series, Language, Description string
-	SeriesIndex                                  float64
-	Cover                                        []byte
+// Metadata is what an EPUB says about itself. Cover is nil if it has none.
+type Metadata struct {
+	Title       string
+	Author      string
+	Series      string
+	SeriesIndex float64
+	Language    string
+	Description string
+	Cover       []byte
 }
 
 // Limits on uncompressed sizes, so a crafted archive cannot exhaust memory.
 const (
-	maxXML   = 5 << 20
-	maxCover = 20 << 20
+	maxXMLBytes   = 5 << 20
+	maxCoverBytes = 20 << 20
 )
 
 type container struct {
@@ -36,14 +40,16 @@ type container struct {
 	} `xml:"rootfiles>rootfile"`
 }
 
-type item struct {
+// manifestItem is one file listed in the package document.
+type manifestItem struct {
 	ID         string `xml:"id,attr"`
 	Href       string `xml:"href,attr"`
 	Type       string `xml:"media-type,attr"`
 	Properties string `xml:"properties,attr"`
 }
 
-type pkg struct {
+// packageDocument is the OPF file that describes the book.
+type packageDocument struct {
 	Metadata struct {
 		Titles       []string `xml:"title"`
 		Creators     []string `xml:"creator"`
@@ -58,104 +64,141 @@ type pkg struct {
 			Value    string `xml:",chardata"`
 		} `xml:"meta"`
 	} `xml:"metadata"`
-	Manifest []item `xml:"manifest>item"`
+	Manifest []manifestItem `xml:"manifest>item"`
 	Spine    []struct {
 		IDRef string `xml:"idref,attr"`
 	} `xml:"spine>itemref"`
 }
 
-// Read parses the EPUB at name.
-func Read(name string) (Meta, error) {
-	var m Meta
-	z, err := zip.OpenReader(name)
+// Read parses the EPUB at path.
+func Read(path string) (Metadata, error) {
+	archive, err := zip.OpenReader(path)
 	if err != nil {
-		return m, fmt.Errorf("not a valid EPUB: %w", err)
+		return Metadata{}, fmt.Errorf("not a valid EPUB: %w", err)
 	}
-	defer z.Close()
+	defer archive.Close()
 
-	files := make(map[string]*zip.File, len(z.File))
-	for _, f := range z.File {
-		files[f.Name] = f
-	}
-
-	var c container
-	if err := decode(files["META-INF/container.xml"], &c); err != nil || len(c.Rootfiles) == 0 {
-		return m, errors.New("not a valid EPUB: no package file listed")
-	}
-	opf := c.Rootfiles[0].Path
-	var p pkg
-	if err := decode(files[opf], &p); err != nil {
-		return m, fmt.Errorf("not a valid EPUB: %w", err)
+	files := make(map[string]*zip.File, len(archive.File))
+	for _, file := range archive.File {
+		files[file.Name] = file
 	}
 
-	md := p.Metadata
-	m.Title = first(md.Titles)
-	m.Author = first(md.Creators)
-	m.Language = first(md.Languages)
-	m.Description = plainText(first(md.Descriptions))
+	documentPath, document, err := readPackage(files)
+	if err != nil {
+		return Metadata{}, err
+	}
+	metadata, coverID := document.describe()
+	metadata.Cover = readCover(files, documentPath, document, coverID)
+	return metadata, nil
+}
 
+// readPackage follows the container file to the package document.
+func readPackage(files map[string]*zip.File) (string, packageDocument, error) {
+	var index container
+	var document packageDocument
+	if err := decodeXML(files["META-INF/container.xml"], &index); err != nil || len(index.Rootfiles) == 0 {
+		return "", document, errors.New("not a valid EPUB: no package file listed")
+	}
+	documentPath := index.Rootfiles[0].Path
+	if err := decodeXML(files[documentPath], &document); err != nil {
+		return "", document, fmt.Errorf("not a valid EPUB: %w", err)
+	}
+	return documentPath, document, nil
+}
+
+// describe returns the text details and the manifest id of an EPUB 2 cover.
+func (d packageDocument) describe() (Metadata, string) {
+	metadata := Metadata{
+		Title:       firstNonEmpty(d.Metadata.Titles),
+		Author:      firstNonEmpty(d.Metadata.Creators),
+		Language:    firstNonEmpty(d.Metadata.Languages),
+		Description: plainText(firstNonEmpty(d.Metadata.Descriptions)),
+	}
 	var coverID string
-	for _, meta := range md.Metas {
+	// Series information comes from Calibre's tags or from EPUB 3 collections.
+	for _, meta := range d.Metadata.Metas {
 		switch {
 		case meta.Name == "cover":
 			coverID = meta.Content
 		case meta.Name == "calibre:series":
-			m.Series = strings.TrimSpace(meta.Content)
+			metadata.Series = strings.TrimSpace(meta.Content)
 		case meta.Name == "calibre:series_index":
-			m.SeriesIndex, _ = strconv.ParseFloat(meta.Content, 64)
-		case meta.Property == "belongs-to-collection" && m.Series == "":
-			m.Series = strings.TrimSpace(meta.Value)
-		case meta.Property == "group-position" && m.SeriesIndex == 0:
-			m.SeriesIndex, _ = strconv.ParseFloat(strings.TrimSpace(meta.Value), 64)
+			metadata.SeriesIndex = parseNumber(meta.Content)
+		case meta.Property == "belongs-to-collection" && metadata.Series == "":
+			metadata.Series = strings.TrimSpace(meta.Value)
+		case meta.Property == "group-position" && metadata.SeriesIndex == 0:
+			metadata.SeriesIndex = parseNumber(meta.Value)
 		}
 	}
+	return metadata, coverID
+}
 
-	// A broken or missing cover should not stop the book from being added.
-	if it, ok := findCover(p.Manifest, coverID); ok {
-		if f := files[resolve(opf, it.Href)]; f != nil {
-			m.Cover, _ = read(f, maxCover)
-		}
+// parseNumber returns 0 for anything that isn't a number.
+func parseNumber(text string) float64 {
+	number, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil {
+		return 0
 	}
-	if m.Cover == nil && len(p.Spine) > 0 {
-		// Some books only show the cover on their first page.
-		for _, it := range p.Manifest {
-			if it.ID == p.Spine[0].IDRef {
-				m.Cover = firstImage(files, resolve(opf, it.Href))
+	return number
+}
+
+// readCover returns nil if there is no usable cover. A broken or missing cover
+// should not stop the book from being added.
+func readCover(files map[string]*zip.File, documentPath string, document packageDocument, coverID string) []byte {
+	if item, found := findCover(document.Manifest, coverID); found {
+		if file := files[resolve(documentPath, item.Href)]; file != nil {
+			if cover, err := readFile(file, maxCoverBytes); err == nil {
+				return cover
 			}
 		}
 	}
-	return m, nil
-}
-
-// resolve turns a link inside the file at from into an archive path.
-func resolve(from, href string) string {
-	href, _, _ = strings.Cut(href, "#")
-	if h, err := url.PathUnescape(href); err == nil {
-		href = h
-	}
-	return path.Join(path.Dir(from), href)
-}
-
-// firstImage returns the first image shown by the page at name.
-func firstImage(files map[string]*zip.File, name string) []byte {
-	f := files[name]
-	if f == nil {
+	if len(document.Spine) == 0 {
 		return nil
 	}
-	page, err := read(f, maxXML)
+	// Some books only show the cover on their first page.
+	for _, item := range document.Manifest {
+		if item.ID == document.Spine[0].IDRef {
+			return firstImage(files, resolve(documentPath, item.Href))
+		}
+	}
+	return nil
+}
+
+// resolve turns a link inside the file at basePath into an archive path.
+func resolve(basePath, href string) string {
+	href, _, _ = strings.Cut(href, "#")
+	if unescaped, err := url.PathUnescape(href); err == nil {
+		href = unescaped
+	}
+	return path.Join(path.Dir(basePath), href)
+}
+
+// firstImage returns the first image shown by the page at pagePath.
+func firstImage(files map[string]*zip.File, pagePath string) []byte {
+	pageFile := files[pagePath]
+	if pageFile == nil {
+		return nil
+	}
+	page, err := readFile(pageFile, maxXMLBytes)
 	if err != nil {
 		return nil
 	}
-	z := html.NewTokenizer(bytes.NewReader(page))
-	for z.Next() != html.ErrorToken {
-		t := z.Token()
-		for _, a := range t.Attr {
+	tokens := html.NewTokenizer(bytes.NewReader(page))
+	for tokens.Next() != html.ErrorToken {
+		tag := tokens.Token()
+		for _, attribute := range tag.Attr {
 			// <img src> or the <image href> inside an SVG wrapper
-			if (t.Data == "img" && a.Key == "src") || (t.Data == "image" && (a.Key == "href" || a.Key == "xlink:href")) {
-				if img := files[resolve(name, a.Val)]; img != nil {
-					b, _ := read(img, maxCover)
-					return b
+			isImageSource := tag.Data == "img" && attribute.Key == "src"
+			isSVGSource := tag.Data == "image" && (attribute.Key == "href" || attribute.Key == "xlink:href")
+			if !isImageSource && !isSVGSource {
+				continue
+			}
+			if file := files[resolve(pagePath, attribute.Val)]; file != nil {
+				picture, err := readFile(file, maxCoverBytes)
+				if err != nil {
+					return nil
 				}
+				return picture
 			}
 		}
 	}
@@ -163,72 +206,74 @@ func firstImage(files map[string]*zip.File, name string) []byte {
 }
 
 // findCover tries the EPUB 3 marker, then the EPUB 2 one, then guesses by name.
-func findCover(items []item, coverID string) (item, bool) {
-	isImage := func(it item) bool { return strings.HasPrefix(it.Type, "image/") }
-	matchers := []func(item) bool{
-		func(it item) bool { return strings.Contains(" "+it.Properties+" ", " cover-image ") },
-		func(it item) bool { return coverID != "" && it.ID == coverID },
-		func(it item) bool { return strings.Contains(strings.ToLower(it.ID+" "+it.Href), "cover") },
+func findCover(items []manifestItem, coverID string) (manifestItem, bool) {
+	matchers := []func(manifestItem) bool{
+		func(item manifestItem) bool { return strings.Contains(" "+item.Properties+" ", " cover-image ") },
+		func(item manifestItem) bool { return coverID != "" && item.ID == coverID },
+		func(item manifestItem) bool { return strings.Contains(strings.ToLower(item.ID+" "+item.Href), "cover") },
 	}
-	for _, match := range matchers {
-		for _, it := range items {
-			if isImage(it) && match(it) {
-				return it, true
+	for _, matches := range matchers {
+		for _, item := range items {
+			if strings.HasPrefix(item.Type, "image/") && matches(item) {
+				return item, true
 			}
 		}
 	}
-	return item{}, false
+	return manifestItem{}, false
 }
 
-func read(f *zip.File, limit int64) ([]byte, error) {
-	r, err := f.Open()
+// readFile reads an archive entry, refusing anything over limit bytes.
+func readFile(file *zip.File, limit int64) ([]byte, error) {
+	reader, err := file.Open()
 	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
-	b, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err == nil && int64(len(b)) > limit {
-		err = fmt.Errorf("%s is too large", f.Name)
+	defer reader.Close()
+
+	content, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err == nil && int64(len(content)) > limit {
+		err = fmt.Errorf("%s is too large", file.Name)
 	}
-	return b, err
+	return content, err
 }
 
-func decode(f *zip.File, v any) error {
-	if f == nil {
+func decodeXML(file *zip.File, target any) error {
+	if file == nil {
 		return errors.New("file missing from archive")
 	}
-	r, err := f.Open()
+	reader, err := file.Open()
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	d := xml.NewDecoder(io.LimitReader(r, maxXML))
-	d.CharsetReader = charset.NewReaderLabel
-	d.Strict = false
-	return d.Decode(v)
+	defer reader.Close()
+
+	decoder := xml.NewDecoder(io.LimitReader(reader, maxXMLBytes))
+	decoder.CharsetReader = charset.NewReaderLabel
+	decoder.Strict = false // real books are often slightly invalid
+	return decoder.Decode(target)
 }
 
-func first(s []string) string {
-	for _, v := range s {
-		if v = strings.TrimSpace(v); v != "" {
-			return v
+func firstNonEmpty(values []string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
 		}
 	}
 	return ""
 }
 
 // plainText strips the HTML that descriptions often carry.
-func plainText(s string) string {
-	z := html.NewTokenizer(strings.NewReader(s))
-	var b strings.Builder
+func plainText(markup string) string {
+	tokens := html.NewTokenizer(strings.NewReader(markup))
+	var text strings.Builder
 	for {
-		switch z.Next() {
+		switch tokens.Next() {
 		case html.ErrorToken:
-			return strings.Join(strings.Fields(b.String()), " ")
+			return strings.Join(strings.Fields(text.String()), " ")
 		case html.TextToken:
-			b.Write(z.Text())
+			text.Write(tokens.Text())
 		default:
-			b.WriteByte(' ')
+			text.WriteByte(' ')
 		}
 	}
 }

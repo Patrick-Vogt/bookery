@@ -1,18 +1,16 @@
-package api
+package httpapi_test
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
-	"bookery/internal/ai"
-	"bookery/internal/store"
+	"github.com/Patrick-Vogt/bookery/server/internal/epubtest"
+	"github.com/Patrick-Vogt/bookery/server/internal/library"
+	"github.com/Patrick-Vogt/bookery/server/internal/synopsis"
 )
 
 // fakeProviders imitates the two APIs closely enough for the real clients.
@@ -50,33 +48,18 @@ func fakeProviders(t *testing.T, calls *[]string) *httptest.Server {
 	}))
 }
 
-func TestSynopsis(t *testing.T) {
+func TestAPI_Synopsis(t *testing.T) {
 	var calls []string
 	fake := fakeProviders(t, &calls)
 	defer fake.Close()
-	dir := t.TempDir()
-	db, err := store.Open(filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	app, err := New(context.Background(), db, Config{DataDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	app.ai = ai.Client{AnthropicURL: fake.URL, OpenAIURL: fake.URL}
-	srv := httptest.NewServer(app.Handler())
-	defer srv.Close()
-	client := func() testClient {
-		jar, _ := cookiejar.New(nil)
-		return testClient{t, srv.URL, &http.Client{Jar: jar}}
-	}
+	app := newTestApp(t, testOptions{providers: synopsis.Client{AnthropicURL: fake.URL, OpenAIURL: fake.URL}})
+	client := app.client
 	admin, member := client(), client()
 	admin.json("POST", "/api/setup", `{"name":"A","email":"a@example.test","password":"password-1"}`, 201, nil)
 	admin.json("POST", "/api/users", `{"name":"B","email":"b@example.test","password":"password-2","role":"member"}`, 201, nil)
 	member.json("POST", "/api/login", `{"email":"b@example.test","password":"password-2"}`, 200, nil)
-	admin.upload("x.epub", testEPUB(t, "Known", "Someone"), 201, nil)
-	admin.upload("y.epub", testEPUB(t, "Obscure", "Nobody"), 201, nil)
+	admin.upload("x.epub", epubtest.Build(t, "Known", "Someone"), 201, nil)
+	admin.upload("y.epub", epubtest.Build(t, "Obscure", "Nobody"), 201, nil)
 
 	member.json("POST", "/api/books/1/synopsis", "", 409, nil) // nothing set up
 	member.json("GET", "/api/settings/ai", "", 403, nil)
@@ -86,7 +69,7 @@ func TestSynopsis(t *testing.T) {
 		{"anthropic", "ant-key", "claude-test", "claude-test"},
 		{"openai", "oai-key", "gpt-new", "gpt-new,gpt-old"},
 	} {
-		var models []ai.Model
+		var models []synopsis.Model
 		admin.json("POST", "/api/settings/ai/models", `{"provider":"`+p.name+`","apiKey":"`+p.key+`"}`, 200, &models)
 		ids := []string{}
 		for _, m := range models {
@@ -99,7 +82,7 @@ func TestSynopsis(t *testing.T) {
 		admin.json("PUT", "/api/settings/ai", `{"provider":"`+p.name+`","apiKey":"`+p.key+`","model":"`+p.model+`"}`, 200, nil)
 
 		calls = nil
-		var b book
+		var b library.Book
 		member.json("POST", "/api/books/1/synopsis", "", 200, &b)
 		if b.Description != "A fine story." || len(calls) != 1 || !strings.Contains(calls[0], "Someone") {
 			t.Fatalf("%s: %q, calls %v", p.name, b.Description, calls)
@@ -122,7 +105,7 @@ func TestSynopsis(t *testing.T) {
 	// automatic synopses: only when asked, turned on, and nothing is there yet
 	admin.json("PUT", "/api/settings/ai", `{"provider":"openai","model":"gpt-new","auto":true}`, 200, nil)
 	calls = nil
-	admin.upload("z.epub", testEPUB(t, "Third", "Someone"), 201, nil)
+	admin.upload("z.epub", epubtest.Build(t, "Third", "Someone"), 201, nil)
 	if len(calls) != 0 {
 		t.Fatalf("described without being asked: %v", calls)
 	}

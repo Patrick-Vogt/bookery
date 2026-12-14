@@ -1,122 +1,29 @@
-package api
+package httpapi_test
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
-	"encoding/json"
-	"image"
-	"image/color"
-	"image/png"
-	"io"
-	"mime/multipart"
 	"net/http"
-	"net/http/cookiejar"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"bookery/internal/mail"
-	"bookery/internal/store"
+	"github.com/Patrick-Vogt/bookery/server/internal/epubtest"
+	"github.com/Patrick-Vogt/bookery/server/internal/library"
+	"github.com/Patrick-Vogt/bookery/server/internal/mail"
 )
 
-type testClient struct {
-	t    *testing.T
-	base string
-	c    *http.Client
-}
-
-func (tc testClient) do(method, path, contentType string, body io.Reader, want int, out any) {
-	tc.t.Helper()
-	req, err := http.NewRequest(method, tc.base+path, body)
-	if err != nil {
-		tc.t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", contentType)
-	res, err := tc.c.Do(req)
-	if err != nil {
-		tc.t.Fatal(err)
-	}
-	defer res.Body.Close()
-	raw, _ := io.ReadAll(res.Body)
-	if res.StatusCode != want {
-		tc.t.Fatalf("%s %s: got %d, want %d: %s", method, path, res.StatusCode, want, raw)
-	}
-	if out != nil {
-		if err := json.Unmarshal(raw, out); err != nil {
-			tc.t.Fatal(err)
-		}
-	}
-}
-
-func (tc testClient) json(method, path, body string, want int, out any) {
-	tc.t.Helper()
-	tc.do(method, path, "application/json", strings.NewReader(body), want, out)
-}
-
-func (tc testClient) upload(name string, data []byte, want int, out any) {
-	tc.t.Helper()
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	part, _ := mw.CreateFormFile("file", name)
-	part.Write(data)
-	mw.Close()
-	tc.do("POST", "/api/books", mw.FormDataContentType(), &buf, want, out)
-}
-
-func testEPUB(t *testing.T, title, author string) []byte {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, 40, 60))
-	for x := range 40 {
-		for y := range 60 {
-			img.Set(x, y, color.RGBA{200, 40, 30, 255})
-		}
-	}
-	var cover, buf bytes.Buffer
-	if err := png.Encode(&cover, img); err != nil {
-		t.Fatal(err)
-	}
-	z := zip.NewWriter(&buf)
-	for name, body := range map[string]string{
-		"META-INF/container.xml": `<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>`,
-		"OPS/book.opf": `<package><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>` + title + `</dc:title>
-			<dc:creator>` + author + `</dc:creator><dc:description>&lt;p&gt;A &lt;b&gt;test&lt;/b&gt;&lt;/p&gt;</dc:description></metadata>
-			<manifest><item id="c" href="c.png" media-type="image/png" properties="cover-image"/><item id="p" href="p.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="p"/></spine></package>`,
-		"OPS/p.xhtml": `<html xmlns="http://www.w3.org/1999/xhtml"><head><title>p</title></head><body><h1>Chapter</h1><p>` + title + `</p></body></html>`,
-		"OPS/c.png":   cover.String(),
-	} {
-		w, err := z.Create(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		io.WriteString(w, body)
-	}
-	z.Close()
-	return buf.Bytes()
-}
-
-func TestLibrary(t *testing.T) {
-	dir := t.TempDir()
-	db, err := store.Open(filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+func TestAPI_Library(t *testing.T) {
 	importDir := t.TempDir()
-	app, err := New(context.Background(), db, Config{DataDir: dir, ImportDir: importDir})
-	if err != nil {
-		t.Fatal(err)
-	}
 	var sent []mail.Message
-	app.send = func(_ context.Context, _ mail.Config, m mail.Message) error { sent = append(sent, m); return nil }
-	srv := httptest.NewServer(app.Handler())
-	defer srv.Close()
-	client := func() testClient {
-		jar, _ := cookiejar.New(nil)
-		return testClient{t, srv.URL, &http.Client{Jar: jar}}
-	}
+	app := newTestApp(t, testOptions{
+		importDir: importDir,
+		send: func(_ context.Context, _ mail.Config, m mail.Message) error {
+			sent = append(sent, m)
+			return nil
+		},
+	})
+	client := app.client
 	admin, member, anon := client(), client(), client()
 
 	anon.json("GET", "/api/books", "", 401, nil)
@@ -129,17 +36,17 @@ func TestLibrary(t *testing.T) {
 	member.json("POST", "/api/login", `{"email":"bo@example.test","password":"password-2"}`, 200, nil)
 	member.json("GET", "/api/users", "", 403, nil)
 
-	data := testEPUB(t, "Das Café", "Jo Writer")
-	var b book
+	data := epubtest.Build(t, "Das Café", "Jo Writer")
+	var b library.Book
 	member.upload("x.epub", data, 201, &b)
-	if b.Title != "Das Café" || b.Author != "Jo Writer" || b.Description != "A test" || !b.HasCover || b.Color != "#c8281e" && !strings.HasPrefix(b.Color, "#c") {
+	if b.Title != "Das Café" || b.Author != "Jo Writer" || b.Description != "A test" || !b.HasCover || !strings.HasPrefix(b.Color, "#c") {
 		t.Fatalf("unexpected book: %+v", b)
 	}
 	member.upload("again.epub", data, 409, nil)
 	member.upload("broken.epub", []byte("nope"), 422, nil)
 	member.upload("notes.txt", []byte("nope"), 400, nil)
 
-	var found []book
+	var found []library.Book
 	for query, want := range map[string]int{"cafe": 1, "jo+wri": 1, "zzz": 0, "%22%29*": 0, "": 1} {
 		member.json("GET", "/api/books?q="+query, "", 200, &found)
 		if len(found) != want {
@@ -174,14 +81,14 @@ func TestLibrary(t *testing.T) {
 	}
 
 	// folder import: one new file, one duplicate, one broken, one hidden
-	for name, body := range map[string][]byte{"new.epub": testEPUB(t, "Second", "A"), "dup.epub": data, "bad.pdf": []byte("x"), "._new.epub": []byte("x")} {
+	for name, body := range map[string][]byte{"new.epub": epubtest.Build(t, "Second", "A"), "dup.epub": data, "bad.pdf": []byte("x"), "._new.epub": []byte("x")} {
 		if err := os.WriteFile(filepath.Join(importDir, name), body, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	admin.json("POST", "/api/import", "", 202, nil)
-	app.Wait()
-	var st importState
+	app.importer.Wait()
+	var st library.ImportStatus
 	admin.json("GET", "/api/import", "", 200, &st)
 	got := map[string]string{}
 	for _, r := range st.Results {
@@ -193,14 +100,14 @@ func TestLibrary(t *testing.T) {
 
 	admin.json("DELETE", "/api/books/1", "", 204, nil)
 	member.json("GET", "/api/books/1", "", 404, nil)
-	if _, err := os.Stat(app.bookDir(1)); !os.IsNotExist(err) {
+	if _, err := os.Stat(app.dataDir + "/books/1"); !os.IsNotExist(err) {
 		t.Errorf("files of a deleted book remain: %v", err)
 	}
 	admin.json("DELETE", "/api/users/2", "", 204, nil)
 	member.json("GET", "/api/books", "", 401, nil)
 
 	// a browser on another site must not be able to act for the user
-	req, _ := http.NewRequest("POST", srv.URL+"/api/logout", nil)
+	req, _ := http.NewRequest("POST", app.url+"/api/logout", nil)
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	res, err := admin.c.Do(req)
 	if err != nil {

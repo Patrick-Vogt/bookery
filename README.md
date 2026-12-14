@@ -130,35 +130,52 @@ Update to a newer version:
 git pull && docker compose up -d --build
 ```
 
-## Smaller download
+## Settings file
 
-Converting MOBI, AZW, AZW3 and FB2 needs Calibre, which makes Bookery about
-1.4 GB. If you only use EPUB and PDF, change `build: .` in `compose.yaml` to get
-about 170 MB:
+Bookery works without any settings file. To change the port, the import folder or
+the download size, copy the sample and edit it:
 
-```yaml
-    build:
-      context: .
-      args:
-        WITH_CALIBRE: "0"
+```bash
+cp .env.example .env
 ```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `BOOKERY_PORT` | `8080` | port in your browser |
+| `BOOKERY_IMPORT_FOLDER` | `./import` | folder for bulk import |
+| `WITH_CALIBRE` | `1` | `1` converts MOBI, AZW, AZW3 and FB2 (about 1.4 GB), `0` is EPUB and PDF only (about 170 MB) |
+
+Then run `docker compose up -d --build` again.
 
 ## For developers
 
 The server is written in Go with SQLite (`server/`), the dashboard in Next.js
 (`web/`). The dashboard is built into static files that the Go server delivers.
 
+The server code:
+
+| Folder in `server/` | What it does |
+| --- | --- |
+| `cmd/bookery` | starts the program and connects the parts |
+| `internal/library` | books, covers, conversion, folder import, search |
+| `internal/account` | people, passwords, sign-in |
+| `internal/delivery` | sending to Kindle and the history |
+| `internal/synopsis` | AI synopses |
+| `internal/httpapi` | the web API, which only translates requests |
+| `internal/epub`, `internal/mail` | reading EPUB files, sending email |
+| `internal/database`, `internal/settings`, `internal/config` | storage and startup settings |
+
 Run the server and the dashboard in two terminals:
 
 ```bash
-cd server && go run .
+cd server && make run
 ```
 
 ```bash
 cd web && npm install && npm run dev
 ```
 
-Then open http://localhost:3000. Run the tests with `cd server && go test ./...`.
+Then open http://localhost:3000. Run the tests with `cd server && make check`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
