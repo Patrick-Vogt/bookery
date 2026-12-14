@@ -1,0 +1,13 @@
+services:
+  bookery:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - bookery-data:/data
+      # Drop books here, then use "Import from server folder".
+      - ./import:/import:ro
+    restart: unless-stopped
+
+volumes:
+  bookery-data:

@@ -16,3 +16,6 @@ indent_size = 2
 
 [*.{js,jsx,ts,tsx,vue,scss,css}]
 indent_size = 2
+
+[*.go]
+indent_style = tab

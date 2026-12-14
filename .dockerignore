@@ -1,0 +1,11 @@
+# Only the two source folders belong in the image.
+*
+!web
+!server
+web/node_modules
+web/.next
+web/out
+server/data
+**/.env*
+**/._*
+**/.DS_Store

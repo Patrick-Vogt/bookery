@@ -1,12 +1,9 @@
-
-\.vscode/
-/node_modules
-/public/hot
-/storage/*.key
-/vendor
+# secrets, local data and books never belong in git
 .env
-.phpunit.result.cache
-Homestead.json
-Homestead.yaml
-npm-debug.log
-yarn-error.log
+.DS_Store
+._*
+/server/data
+/import
+/uploads
+*.db
+*.db-*
